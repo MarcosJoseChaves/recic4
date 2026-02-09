@@ -760,6 +760,8 @@ def enviar_email_recuperacao(destinatario, assunto, corpo):
     smtp_password = os.getenv("SMTP_PASSWORD")
     smtp_from = os.getenv("SMTP_FROM", smtp_user)
     smtp_use_tls = os.getenv("SMTP_USE_TLS", "false").lower() == "true"
+    smtp_security = os.getenv("SMTP_SECURITY", "").strip().lower()
+    smtp_timeout = int(os.getenv("SMTP_TIMEOUT", "20"))
 
     faltantes = []
     if not smtp_host:
@@ -788,20 +790,46 @@ def enviar_email_recuperacao(destinatario, assunto, corpo):
     mensagem["To"] = destinatario
     mensagem.set_content(corpo)
 
-    try:
-        if smtp_use_tls:
-            with smtplib.SMTP(smtp_host, smtp_port) as server:
-                server.starttls()
-                server.login(smtp_user, smtp_password)
-                server.send_message(mensagem)
-        else:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port) as server:
-                server.login(smtp_user, smtp_password)
-                server.send_message(mensagem)
-    except Exception as exc:
-        return False, f"Erro ao enviar e-mail: {exc}"
+    if smtp_security in {"tls", "starttls"}:
+        modos = ["starttls"]
+    elif smtp_security in {"ssl", "smtps"}:
+        modos = ["ssl"]
+    elif smtp_security in {"none", "plain"}:
+        modos = ["plain"]
+    elif smtp_use_tls:
+        modos = ["starttls"]
+    else:
+        modos = ["ssl", "starttls", "plain"]
 
-    return True, "E-mail enviado com sucesso."
+    erros = []
+    for modo in modos:
+        try:
+            if modo == "ssl":
+                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=smtp_timeout) as server:
+                    server.login(smtp_user, smtp_password)
+                    server.send_message(mensagem)
+            else:
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=smtp_timeout) as server:
+                    server.ehlo()
+                    if modo == "starttls":
+                        if not server.has_extn("starttls"):
+                            raise RuntimeError("Servidor SMTP não oferece suporte a STARTTLS nesta porta.")
+                        server.starttls()
+                        server.ehlo()
+                    server.login(smtp_user, smtp_password)
+                    server.send_message(mensagem)
+            return True, "E-mail enviado com sucesso."
+        except Exception as exc:
+            erros.append(f"{modo}: {exc}")
+
+    app.logger.error("Falha ao enviar e-mail de recuperação. Tentativas SMTP: %s", " | ".join(erros))
+    detalhe = " | ".join(erros)
+    if "STARTTLS extension not supported" in detalhe or "não oferece suporte a STARTTLS" in detalhe:
+        return False, (
+            "Erro ao enviar e-mail: o servidor SMTP dessa porta não aceita STARTTLS. "
+            "Ajuste SMTP_SECURITY/porta (ex.: 465=ssl, 587=starttls)."
+        )
+    return False, f"Erro ao enviar e-mail: {detalhe}"
 
 
 def renderizar_template_com_fallback(template_name, **contexto):
@@ -900,97 +928,104 @@ def recuperar_senha():
             erro = "Informe o e-mail cadastrado."
             return render_template('recuperar_senha.html', erro=erro, mensagem=mensagem)
 
-        conn = conectar_banco()
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT id, username, email
-            FROM usuarios
-            WHERE LOWER(email) = LOWER(%s) AND ativo = TRUE
-            """,
-            (email,),
-        )
-        user_data = cur.fetchone()
-
-        if user_data:
-            token = secrets.token_urlsafe(32)
-            expira_em = datetime.utcnow() + timedelta(hours=1)
+        conn = None
+        cur = None
+        mensagem = "Se o e-mail estiver cadastrado, você receberá as instruções em instantes."
+        try:
+            conn = conectar_banco()
+            cur = conn.cursor()
             cur.execute(
                 """
-                UPDATE usuarios
-                SET reset_token = %s, reset_token_expira = %s
-                WHERE id = %s
+                SELECT id, username, email
+                FROM usuarios
+                WHERE LOWER(email) = LOWER(%s) AND ativo = TRUE
                 """,
-                (token, expira_em, user_data[0]),
+                (email,),
             )
-            conn.commit()
 
-            base_url = os.getenv("APP_BASE_URL", request.url_root).rstrip("/")
-            link = f"{base_url}{url_for('redefinir_senha', token=token)}"
-            corpo = (
-                f"Olá, {user_data[1]}!\n\n"
-                "Recebemos uma solicitação para redefinir sua senha. "
-                "Clique no link abaixo para criar uma nova senha:\n\n"
-                f"{link}\n\n"
-                "Se você não solicitou esta recuperação, ignore este e-mail."
-            )
-            ok, retorno = enviar_email_recuperacao(
-                destinatario=user_data[2],
-                assunto="Recuperação de senha - Sistema Recic3",
-                corpo=corpo,
-            )
-            if ok:
-                mensagem = "Se o e-mail estiver cadastrado, você receberá as instruções em instantes."
-            else:
-                mensagem = "Se o e-mail estiver cadastrado, você receberá as instruções em instantes."
-                if "Configuração de e-mail incompleta" not in retorno:
-                    erro = retorno
-        else:
-            mensagem = "Se o e-mail estiver cadastrado, você receberá as instruções em instantes."
+            user_data = cur.fetchone()
+            if user_data:
+                token = secrets.token_urlsafe(32)
+                expira_em = datetime.utcnow() + timedelta(hours=1)
+                cur.execute(
+                    """
+                    UPDATE usuarios
+                    SET reset_token = %s, reset_token_expira = %s
+                    WHERE id = %s
+                    """,
+                    (token, expira_em, user_data[0]),
+                )
+                conn.commit()
 
-        cur.close()
-        conn.close()
+                base_url = os.getenv("APP_BASE_URL", request.url_root).rstrip("/")
+                link = f"{base_url}{url_for('redefinir_senha', token=token)}"
+                corpo = (
+                    f"Olá, {user_data[1]}!\n\n"
+                    "Recebemos uma solicitação para redefinir sua senha. "
+                    "Clique no link abaixo para criar uma nova senha:\n\n"
+                    f"{link}\n\n"
+                    "Se você não solicitou esta recuperação, ignore este e-mail."
+                )
+                ok, retorno = enviar_email_recuperacao(
+                    destinatario=user_data[2],
+                    assunto="Recuperação de senha - Sistema Recic3",
+                    corpo=corpo,
+                )
+                if not ok and "Configuração de e-mail incompleta" not in retorno:
+                    if "STARTTLS" in retorno or "SMTP" in retorno:
+                        erro = (
+                            "Não conseguimos enviar o e-mail agora por configuração do servidor. "
+                            "Peça para verificar SMTP_SECURITY e SMTP_PORT (465=ssl, 587=starttls)."
+                        )
+                    else:
+                        erro = retorno
+        except Exception as e:
+            app.logger.error(f"Erro na recuperação de senha: {e}")
+            erro = "Não foi possível processar sua solicitação agora. Tente novamente em instantes."
+        finally:
+            if cur:
+                cur.close()
+            if conn:
+                conn.close()
 
     return render_template('recuperar_senha.html', erro=erro, mensagem=mensagem)
 
 
 @app.route('/redefinir_senha/<token>', methods=['GET', 'POST'])
 def redefinir_senha(token):
-    conn = conectar_banco()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT id, username, reset_token_expira
-        FROM usuarios
-        WHERE reset_token = %s
-        """,
-        (token,),
-    )
-    user_data = cur.fetchone()
-
-    if not user_data or not user_data[2] or user_data[2] < datetime.utcnow():
-        cur.close()
-        conn.close()
+    token = (token or '').strip()
+    if not token:
         return render_template('redefinir_senha.html', erro="Token inválido ou expirado.")
 
-    if request.method == 'POST':
-        nova_senha = request.form.get('nova_senha')
-        confirmar_senha = request.form.get('confirmar_senha')
+    conn = None
+    cur = None
+    try:
+        conn = conectar_banco()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT id, username, reset_token_expira
+            FROM usuarios
+            WHERE reset_token = %s
+            """,
+            (token,),
+        )
+        user_data = cur.fetchone()
+
+        if not user_data or not user_data[2] or user_data[2] < datetime.utcnow():
+            return render_template('redefinir_senha.html', erro="Token inválido ou expirado.")
+
+        if request.method == 'GET':
+            return render_template('redefinir_senha.html')
+
+        nova_senha = (request.form.get('nova_senha') or '').strip()
+        confirmar_senha = (request.form.get('confirmar_senha') or '').strip()
 
         if not nova_senha or not confirmar_senha:
-            cur.close()
-            conn.close()
             return render_template('redefinir_senha.html', erro="Preencha todos os campos.")
 
         if nova_senha != confirmar_senha:
-            cur.close()
-            conn.close()
             return render_template('redefinir_senha.html', erro="As senhas não conferem.")
-
-        if len(nova_senha) < 6:
-            cur.close()
-            conn.close()
-            return render_template('redefinir_senha.html', erro="A senha deve ter pelo menos 6 caracteres.")
 
         novo_hash = generate_password_hash(nova_senha)
         cur.execute(
@@ -1002,13 +1037,19 @@ def redefinir_senha(token):
             (novo_hash, user_data[0]),
         )
         conn.commit()
-        cur.close()
-        conn.close()
         return render_template('redefinir_senha.html', sucesso="Senha redefinida com sucesso! Faça login.")
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        app.logger.error(f"Erro ao redefinir senha: {e}")
+        return render_template('redefinir_senha.html', erro="Erro interno ao validar o link de recuperação.")
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
 
-    cur.close()
-    conn.close()
-    return render_template('redefinir_senha.html')
+
 
 @app.route('/logout')
 @login_required
